@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>软件版本管理系统</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">SV</div>
+      <div>
+        <h1>软件版本管理系统</h1>
+        <p>基线排期 · 分支切出/汇入 · GitLab MR 监控</p>
+      </div>
+    </div>
+    <div class="toolbar">
+      <button id="btnPrev" class="btn ghost" title="向前">‹</button>
+      <button id="btnToday" class="btn">回到本周</button>
+      <button id="btnNext" class="btn ghost" title="向后">›</button>
+      <label class="zoom">
+        缩放
+        <input id="zoomRange" type="range" min="22" max="52" value="34" />
+      </label>
+      <button id="btnAddBaseline" class="btn primary">添加基线</button>
+      <button id="btnSync" class="btn">同步 MR</button>
+      <button id="btnSettings" class="btn">GitLab 设置</button>
+    </div>
+  </header>
+
+  <section class="status-strip">
+    <span id="weekHint">按周查看排期</span>
+    <span id="syncHint">GitLab 未配置</span>
+  </section>
+
+  <main class="workspace">
+    <div class="timeline-shell" id="timelineShell">
+      <div class="corner" id="cornerCell">基线名称</div>
+      <div class="week-head" id="weekHead"></div>
+      <div class="label-col" id="labelCol"></div>
+      <div class="canvas-wrap" id="canvasWrap">
+        <svg id="linkLayer" class="link-layer"></svg>
+        <div id="gridLayer" class="grid-layer"></div>
+        <div id="nodeLayer" class="node-layer"></div>
+      </div>
+    </div>
+  </main>
+
+  <div id="tooltip" class="tooltip hidden"></div>
+  <div id="contextMenu" class="context-menu hidden"></div>
+
+  <div id="modalRoot" class="modal-root hidden">
+    <div class="modal-backdrop" data-close="1"></div>
+    <div class="modal" id="modalBox"></div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
