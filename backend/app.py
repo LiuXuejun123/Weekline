@@ -5,14 +5,15 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.orm import Session, joinedload
 
 from db import Base, SessionLocal, engine, get_db
+from changes_io import export_csv, import_csv
 from gitlab_sync import (
     get_setting,
     mask_token,
@@ -22,6 +23,7 @@ from gitlab_sync import (
     sync_one,
     test_gitlab,
 )
+from jira_sync import extract_jira_keys, jira_settings_out, resolve_jira_issues, test_jira
 from models import Baseline, Connection, MergeRequest, Node
 from schemas import (
     BaselineIn,
@@ -46,6 +48,40 @@ ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
 VALID_MR_STATUS = {"pending_review", "review_done", "merged"}
 VALID_CONN_KIND = {"branch_out", "merge_in"}
+
+
+def backfill_demo_changes(db: Session) -> None:
+    samples = {
+        "感知模型 5.1 合入": {
+            "owner": "张工",
+            "target_branch": "release/asd-5.0",
+            "jira_keys": "ASD-128, ASD-141",
+            "jira_issues": '[{"key":"ASD-128","summary":"感知模型 5.1 漏检问题","status":"处理中","url":""},{"key":"ASD-141","summary":"夜间场景召回不足","status":"待验证","url":""}]',
+        },
+        "规划控制策略更新": {
+            "owner": "王工",
+            "target_branch": "release/asd-5.0",
+            "jira_keys": "ASD-133",
+            "jira_issues": '[{"key":"ASD-133","summary":"路口博弈策略更新","status":"已解决","url":""}]',
+        },
+        "诊断日志格式统一": {
+            "owner": "陈工",
+            "target_branch": "release/asd-5.0",
+            "jira_keys": "ASD-119",
+            "jira_issues": '[{"key":"ASD-119","summary":"诊断日志字段不统一","status":"关闭","url":""}]',
+        },
+    }
+    changed = False
+    for title, values in samples.items():
+        rows = db.query(MergeRequest).filter(MergeRequest.title == title).all()
+        for row in rows:
+            if row.jira_keys:
+                continue
+            for key, value in values.items():
+                setattr(row, key, value)
+            changed = True
+    if changed:
+        db.commit()
 
 
 def node_to_out(node: Node) -> NodeOut:
@@ -88,9 +124,19 @@ async def lifespan(_app: FastAPI):
         columns = [row[1] for row in conn.execute(text("PRAGMA table_info(baselines)"))]
         if "project_name" not in columns:
             conn.execute(text("ALTER TABLE baselines ADD COLUMN project_name VARCHAR(300) DEFAULT ''"))
+        mr_columns = [row[1] for row in conn.execute(text("PRAGMA table_info(merge_requests)"))]
+        for column, ddl in (
+            ("owner", "ALTER TABLE merge_requests ADD COLUMN owner VARCHAR(120) DEFAULT ''"),
+            ("target_branch", "ALTER TABLE merge_requests ADD COLUMN target_branch VARCHAR(200) DEFAULT ''"),
+            ("jira_keys", "ALTER TABLE merge_requests ADD COLUMN jira_keys VARCHAR(300) DEFAULT ''"),
+            ("jira_issues", "ALTER TABLE merge_requests ADD COLUMN jira_issues TEXT DEFAULT ''"),
+        ):
+            if column not in mr_columns:
+                conn.execute(text(ddl))
     db = SessionLocal()
     try:
         seed_if_empty(db)
+        backfill_demo_changes(db)
         if not get_setting(db, "poll_interval_seconds"):
             set_setting(db, "poll_interval_seconds", "120")
             db.commit()
@@ -392,12 +438,17 @@ async def add_merge_request(node_id: int, payload: MergeRequestIn, db: Session =
         raise HTTPException(404, "节点不存在")
     status = payload.status if payload.status in VALID_MR_STATUS else "pending_review"
     parsed = parse_mr_url(payload.url) if payload.url else None
+    title = payload.title.strip() or payload.content.strip()
+    jira_keys = payload.jira_keys.strip() or extract_jira_keys(title, payload.content, payload.related_issues)
     row = MergeRequest(
         node_id=node_id,
-        title=payload.title.strip(),
+        title=title,
         content=(payload.content or payload.title).strip(),
         people=payload.people.strip(),
+        owner=payload.owner.strip() or payload.people.strip(),
+        target_branch=payload.target_branch.strip(),
         related_issues=payload.related_issues.strip(),
+        jira_keys=jira_keys,
         url=payload.url.strip(),
         gitlab_project=parsed["project"] if parsed else "",
         gitlab_iid=parsed["iid"] if parsed else None,
@@ -410,8 +461,10 @@ async def add_merge_request(node_id: int, payload: MergeRequestIn, db: Session =
     gitlab_url = get_setting(db, "gitlab_url")
     if token and row.url:
         await sync_one(db, row, gitlab_url, token)
-        db.commit()
-        db.refresh(row)
+    elif row.jira_keys:
+        row.jira_issues = await resolve_jira_issues(db, row.jira_keys)
+    db.commit()
+    db.refresh(row)
     return row
 
 
@@ -437,6 +490,40 @@ def update_merge_request(mr_id: int, payload: MergeRequestUpdate, db: Session = 
     return row
 
 
+@app.post("/api/mrs/{mr_id}/refresh-jira", response_model=MergeRequestOut)
+async def refresh_mr_jira(mr_id: int, db: Session = Depends(get_db)):
+    row = db.get(MergeRequest, mr_id)
+    if not row:
+        raise HTTPException(404, "MR 不存在")
+    if not row.jira_keys:
+        row.jira_keys = extract_jira_keys(row.title, row.content, row.related_issues)
+    row.jira_issues = await resolve_jira_issues(db, row.jira_keys)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+@app.get("/api/changes/export")
+def export_changes(node_id: int | None = None, db: Session = Depends(get_db)):
+    filename = "change-records.csv" if node_id is None else f"change-records-node-{node_id}.csv"
+    return Response(
+        content=export_csv(db, node_id),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/changes/import")
+async def import_changes(
+    file: UploadFile = File(...),
+    node_id: int | None = None,
+    db: Session = Depends(get_db),
+):
+    raw = (await file.read()).decode("utf-8-sig")
+    result = import_csv(db, raw, default_node_id=node_id)
+    return result
+
+
 @app.delete("/api/mrs/{mr_id}")
 def delete_merge_request(mr_id: int, db: Session = Depends(get_db)):
     row = db.get(MergeRequest, mr_id)
@@ -455,6 +542,7 @@ async def sync_mrs(db: Session = Depends(get_db)):
 @app.get("/api/settings", response_model=SettingsOut)
 def read_settings(db: Session = Depends(get_db)):
     token = get_setting(db, "gitlab_token")
+    jira = jira_settings_out(db)
     return SettingsOut(
         gitlab_url=get_setting(db, "gitlab_url"),
         gitlab_token_set=bool(token),
@@ -462,6 +550,10 @@ def read_settings(db: Session = Depends(get_db)):
         poll_interval_seconds=int(get_setting(db, "poll_interval_seconds", "120") or 120),
         last_sync_at=get_setting(db, "last_sync_at") or None,
         last_sync_message=get_setting(db, "last_sync_message"),
+        jira_url=jira["jira_url"],
+        jira_username=jira["jira_username"],
+        jira_password_set=jira["jira_password_set"],
+        jira_password_masked=jira["jira_password_masked"],
     )
 
 
@@ -472,8 +564,22 @@ def update_settings(payload: SettingsIn, db: Session = Depends(get_db)):
         set_setting(db, "gitlab_token", payload.gitlab_token.strip())
     interval = max(30, int(payload.poll_interval_seconds or 120))
     set_setting(db, "poll_interval_seconds", str(interval))
+    set_setting(db, "jira_url", payload.jira_url.strip().rstrip("/"))
+    set_setting(db, "jira_username", payload.jira_username.strip())
+    if payload.jira_password is not None and payload.jira_password.strip() and "*" not in payload.jira_password:
+        set_setting(db, "jira_password", payload.jira_password.strip())
     db.commit()
     return read_settings(db)
+
+
+@app.post("/api/settings/test-jira")
+async def settings_test_jira(db: Session = Depends(get_db)):
+    url = get_setting(db, "jira_url")
+    username = get_setting(db, "jira_username")
+    password = get_setting(db, "jira_password")
+    if not url or not username or not password:
+        raise HTTPException(400, "请先保存 Jira 地址、用户名和密码")
+    return await test_jira(url, username, password)
 
 
 @app.post("/api/settings/test-gitlab")

@@ -73,6 +73,17 @@ def extract_issues(*texts: str) -> str:
     return ", ".join(found)
 
 
+def owner_from_mr(mr: dict[str, Any]) -> str:
+    assignees = mr.get("assignees") or []
+    if assignees and isinstance(assignees[0], dict) and assignees[0].get("name"):
+        return assignees[0]["name"]
+    assignee = mr.get("assignee") or {}
+    if isinstance(assignee, dict) and assignee.get("name"):
+        return assignee["name"]
+    author = mr.get("author") or {}
+    return author.get("name") or ""
+
+
 def gitlab_headers(token: str) -> dict[str, str]:
     return {"PRIVATE-TOKEN": token, "Accept": "application/json"}
 
@@ -172,7 +183,14 @@ async def sync_one(db: Session, item: MergeRequest, default_base: str, token: st
         item.title = mr.get("title") or item.title
         item.content = mr.get("title") or item.content
         item.people = people_from_mr(mr) or item.people
+        item.owner = owner_from_mr(mr) or item.owner
+        item.target_branch = mr.get("target_branch") or item.target_branch
         item.related_issues = extract_issues(mr.get("title") or "", mr.get("description") or "") or item.related_issues
+        from jira_sync import extract_jira_keys, resolve_jira_issues
+
+        item.jira_keys = extract_jira_keys(mr.get("title") or "", mr.get("description") or "") or item.jira_keys
+        if item.jira_keys:
+            item.jira_issues = await resolve_jira_issues(db, item.jira_keys)
         item.url = mr.get("web_url") or item.url
         item.status = map_mr_status(mr, approvals)
         item.last_synced_at = datetime.utcnow()

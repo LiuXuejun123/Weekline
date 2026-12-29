@@ -63,7 +63,11 @@ class MergeRequestOut(BaseModel):
     title: str
     content: str
     people: str
+    owner: str = ""
+    target_branch: str = ""
     related_issues: str
+    jira_keys: str = ""
+    jira_issues: str = ""
     url: str
     gitlab_project: str
     gitlab_iid: Optional[int]
@@ -125,7 +129,10 @@ class MergeRequestIn(BaseModel):
     title: str = ""
     content: str = ""
     people: str = ""
+    owner: str = ""
+    target_branch: str = ""
     related_issues: str = ""
+    jira_keys: str = ""
     url: str = ""
     status: str = "pending_review"
 
@@ -134,7 +141,10 @@ class MergeRequestUpdate(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
     people: Optional[str] = None
+    owner: Optional[str] = None
+    target_branch: Optional[str] = None
     related_issues: Optional[str] = None
+    jira_keys: Optional[str] = None
     url: Optional[str] = None
     status: Optional[str] = None
 
@@ -143,6 +153,9 @@ class SettingsIn(BaseModel):
     gitlab_url: str = ""
     gitlab_token: Optional[str] = None
     poll_interval_seconds: int = 120
+    jira_url: str = ""
+    jira_username: str = ""
+    jira_password: Optional[str] = None
 
 
 class SettingsOut(BaseModel):
@@ -152,6 +165,10 @@ class SettingsOut(BaseModel):
     poll_interval_seconds: int
     last_sync_at: Optional[str] = None
     last_sync_message: str = ""
+    jira_url: str = ""
+    jira_username: str = ""
+    jira_password_set: bool = False
+    jira_password_masked: str = ""
 
 
 class TimelineOut(BaseModel):

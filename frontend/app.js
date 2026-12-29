@@ -232,7 +232,7 @@ function updateStatus() {
   if (state.settings.gitlab_token_set) {
     els.syncHint.textContent = `GitLab 已配置${state.settings.last_sync_at ? " · 上次同步 " + state.settings.last_sync_at : ""} ${state.settings.last_sync_message || ""}`;
   } else {
-    els.syncHint.textContent = "GitLab 未配置，可在设置中填入地址和 Personal Access Token";
+    els.syncHint.textContent = "可在系统设置中配置 GitLab Token 与 Jira 账号";
   }
 }
 
@@ -567,6 +567,71 @@ function openNodeModal(baselineId, node = null, presetDate = "") {
   };
 }
 
+function parseJiraIssues(raw) {
+  if (!raw) return [];
+  try {
+    const data = JSON.parse(raw);
+    if (Array.isArray(data)) return data;
+  } catch (_err) {
+    return [{ key: "", summary: raw, status: "", url: "" }];
+  }
+  return [];
+}
+
+function jiraIssueText(mr) {
+  const items = parseJiraIssues(mr.jira_issues);
+  if (items.length) {
+    return items
+      .map((item) => {
+        const label = [item.key, item.summary].filter(Boolean).join(" ");
+        return item.status ? `${label}（${item.status}）` : label;
+      })
+      .filter(Boolean)
+      .join("；");
+  }
+  return mr.jira_issues || "未查询";
+}
+
+function changeTable(list) {
+  if (!list.length) return `<div class="empty">暂无变更记录</div>`;
+  const rows = list
+    .map((mr) => {
+      const issues = parseJiraIssues(mr.jira_issues);
+      const jiraHtml = issues.length
+        ? issues
+            .map((item) => {
+              const text = escapeHtml([item.key, item.summary].filter(Boolean).join(" ") + (item.status ? `（${item.status}）` : ""));
+              return item.url ? `<a href="${escapeHtml(item.url)}" target="_blank" rel="noreferrer">${text}</a>` : text;
+            })
+            .join("<br>")
+        : escapeHtml(jiraIssueText(mr));
+      return `<tr>
+        <td>${escapeHtml(mr.title || mr.content || "未命名 MR")}</td>
+        <td>${escapeHtml(mr.target_branch || "未填")}</td>
+        <td>${escapeHtml(mr.owner || mr.people || "未填")}</td>
+        <td>${mr.url ? `<a href="${escapeHtml(mr.url)}" target="_blank" rel="noreferrer">${escapeHtml(mr.url)}</a>` : "未填写"}</td>
+        <td>${escapeHtml(mr.related_issues || mr.jira_keys || "无")}</td>
+        <td>${jiraHtml}</td>
+      </tr>`;
+    })
+    .join("");
+  return `<div class="change-table-wrap">
+    <table class="change-table">
+      <thead>
+        <tr>
+          <th>MR标题</th>
+          <th>目标分支</th>
+          <th>负责人</th>
+          <th>MR连接</th>
+          <th>关联的问题单号</th>
+          <th>Jira问题</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+  </div>`;
+}
+
 function mrCards(list) {
   if (!list.length) return `<div class="empty">暂无</div>`;
   return list
@@ -621,9 +686,11 @@ async function openNodeDetail(nodeId) {
         <h3>登记 MR</h3>
         <form id="mrForm" class="inline-form">
           <label class="field full">MR 链接<input name="url" placeholder="https://gitlab.example.com/group/project/-/merge_requests/12" /></label>
-          <label class="field">内容<input name="content" /></label>
-          <label class="field">人员<input name="people" placeholder="作者 / Reviewer" /></label>
-          <label class="field">关联问题<input name="related_issues" placeholder="#123, #456" /></label>
+          <label class="field">MR 标题<input name="title" /></label>
+          <label class="field">目标分支<input name="target_branch" placeholder="release/asd-5.0" /></label>
+          <label class="field">负责人<input name="owner" placeholder="负责人" /></label>
+          <label class="field">关联问题单号<input name="related_issues" placeholder="#123, ASD-128" /></label>
+          <label class="field">Jira 问题单号<input name="jira_keys" placeholder="ASD-128, ASD-141" /></label>
           <label class="field">初始状态
             <select name="status">
               <option value="pending_review">待 Review</option>
@@ -631,8 +698,18 @@ async function openNodeDetail(nodeId) {
               <option value="merged">合入完成</option>
             </select>
           </label>
-          <div class="modal-actions full"><button class="btn primary" type="submit">添加并尝试同步 GitLab</button></div>
+          <div class="modal-actions full"><button class="btn primary" type="submit">添加并尝试同步 GitLab / Jira</button></div>
         </form>
+      </section>
+      <section class="mr-section plan" id="changeTableSection">
+        <h3>5. 变更记录表</h3>
+        <p class="hint">下滑查看本节点全部 MR。表格包含标题、目标分支、负责人、链接、问题单号和 Jira 问题。</p>
+        <div class="change-actions">
+          <button class="btn" id="exportNodeBtn" type="button">导出本节点</button>
+          <button class="btn" id="importNodeBtn" type="button">导入到本节点</button>
+          <button class="btn" id="refreshJiraBtn" type="button">刷新 Jira 问题</button>
+        </div>
+        ${changeTable(node.merge_requests)}
       </section>
     </div>
     <div class="modal-actions">
@@ -663,6 +740,20 @@ async function openNodeDetail(nodeId) {
     }
   };
   document.getElementById("editNodeBtn").onclick = () => openNodeModal(node.baseline_id, node);
+  document.getElementById("exportNodeBtn").onclick = () => {
+    window.location.href = `/api/changes/export?node_id=${node.id}`;
+  };
+  document.getElementById("importNodeBtn").onclick = () => pickImportFile(node.id);
+  document.getElementById("refreshJiraBtn").onclick = async () => {
+    try {
+      for (const mr of node.merge_requests) {
+        await api(`/api/mrs/${mr.id}/refresh-jira`, { method: "POST" });
+      }
+      await openNodeDetail(node.id);
+    } catch (err) {
+      alert(err.message);
+    }
+  };
   els.modalBox.querySelectorAll("[data-mr-status]").forEach((btn) => {
     btn.onclick = async () => {
       const card = btn.closest("[data-mr-id]");
@@ -777,18 +868,47 @@ function openLinkModal(fromNode, kind) {
   };
 }
 
+function pickImportFile(nodeId = null) {
+  const input = document.getElementById("importFile");
+  input.onchange = async () => {
+    const file = input.files && input.files[0];
+    input.value = "";
+    if (!file) return;
+    const form = new FormData();
+    form.append("file", file);
+    const query = nodeId ? `?node_id=${nodeId}` : "";
+    try {
+      const resp = await fetch(`/api/changes/import${query}`, { method: "POST", body: form });
+      const result = await resp.json();
+      if (!resp.ok) throw new Error(result.detail || "导入失败");
+      const extra = result.errors && result.errors.length ? `\n${result.errors.join("\n")}` : "";
+      alert(`导入完成：新增 ${result.created} 条，跳过 ${result.skipped} 条${extra}`);
+      await loadAll();
+      if (nodeId) await openNodeDetail(nodeId);
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+  input.click();
+}
+
 function openSettings() {
   const s = state.settings || {};
   openModal(`
-    <h2>GitLab 监控设置</h2>
-    <p class="hint">填入 GitLab 地址和 Personal Access Token 后，系统会按周期同步已登记 MR 的 Review / 合入状态。</p>
+    <h2>系统设置</h2>
+    <p class="hint">GitLab 用于同步 MR 状态；Jira 用于按问题单号查询问题标题和状态。</p>
     <form id="settingsForm" class="form-grid">
       ${field("gitlab_url", "GitLab 地址", s.gitlab_url || "", "url", 'placeholder="https://gitlab.example.com"')}
       ${field("gitlab_token", "Personal Access Token", "", "password", 'placeholder="留空则保持原 Token"')}
       ${field("poll_interval_seconds", "同步周期（秒）", s.poll_interval_seconds || 120, "number", 'min="30"')}
       <div class="full hint">当前 Token：${s.gitlab_token_set ? escapeHtml(s.gitlab_token_masked) : "未设置"}</div>
+      ${field("jira_url", "Jira 地址", s.jira_url || "", "url", 'placeholder="https://jira.example.com"')}
+      ${field("jira_username", "Jira 用户名", s.jira_username || "")}
+      ${field("jira_password", "Jira 密码", "", "password", 'placeholder="留空则保持原密码"')}
+      <div class="full hint">当前 Jira 密码：${s.jira_password_set ? escapeHtml(s.jira_password_masked) : "未设置"}</div>
       <div class="modal-actions full">
-        <button type="button" class="btn" id="testGitlabBtn">测试连接</button>
+        <button type="button" class="btn" id="testGitlabBtn">测试 GitLab</button>
+        <button type="button" class="btn" id="testJiraBtn">测试 Jira</button>
         <button type="button" class="btn" data-close="1">取消</button>
         <button type="submit" class="btn primary">保存</button>
       </div>
@@ -803,6 +923,9 @@ function openSettings() {
         gitlab_url: data.gitlab_url,
         gitlab_token: data.gitlab_token || null,
         poll_interval_seconds: Number(data.poll_interval_seconds || 120),
+        jira_url: data.jira_url,
+        jira_username: data.jira_username,
+        jira_password: data.jira_password || null,
       }),
     });
     closeModal();
@@ -811,6 +934,14 @@ function openSettings() {
   document.getElementById("testGitlabBtn").onclick = async () => {
     try {
       const result = await api("/api/settings/test-gitlab", { method: "POST" });
+      alert(result.message);
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+  document.getElementById("testJiraBtn").onclick = async () => {
+    try {
+      const result = await api("/api/settings/test-jira", { method: "POST" });
       alert(result.message);
     } catch (err) {
       alert(err.message);
@@ -842,6 +973,10 @@ function bindEvents() {
     render();
   };
   document.getElementById("btnAddBaseline").onclick = () => openBaselineModal();
+  document.getElementById("btnExport").onclick = () => {
+    window.location.href = "/api/changes/export";
+  };
+  document.getElementById("btnImport").onclick = () => pickImportFile();
   document.getElementById("btnSettings").onclick = () => openSettings();
   document.getElementById("btnSync").onclick = async () => {
     try {

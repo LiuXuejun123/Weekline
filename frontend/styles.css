@@ -264,10 +264,10 @@ body {
 .modal-backdrop { position: absolute; inset: 0; background: rgba(20, 28, 36, 0.45); }
 .modal {
   position: relative;
-  width: min(760px, calc(100vw - 32px));
+  width: min(1080px, calc(100vw - 32px));
   max-height: calc(100vh - 48px);
   overflow: auto;
-  margin: 40px auto;
+  margin: 24px auto;
   background: #fff;
   border-radius: 14px;
   padding: 18px 18px 16px;
@@ -300,6 +300,12 @@ label.field textarea { min-height: 90px; resize: vertical; }
 .mr-card:last-child { margin-bottom: 0; }
 .mr-meta { color: #3d4c59; font-size: 12px; margin-top: 4px; }
 .mr-card a { color: #1d4e89; }
+.change-table-wrap { overflow: auto; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
+.change-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.change-table th, .change-table td { padding: 8px 10px; border-bottom: 1px solid var(--grid); text-align: left; vertical-align: top; }
+.change-table th { background: #f4f7fa; color: #415261; font-weight: 700; white-space: nowrap; }
+.change-table a { color: #1d4e89; }
+.change-actions { display: flex; gap: 8px; margin: 8px 0 0; }
 .inline-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
 .inline-form .full { grid-column: 1 / -1; }
 .empty { color: var(--muted); font-size: 12px; }
