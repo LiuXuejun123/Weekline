@@ -12,11 +12,24 @@ from gitlab_sync import get_setting, mask_token
 JIRA_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 
 
+def is_zz_key(key: str) -> bool:
+    return (key or "").strip().upper().startswith("ZZ")
+
+
+def filter_zz_keys(keys_text: str) -> str:
+    found: list[str] = []
+    for item in (keys_text or "").replace("，", ",").split(","):
+        key = item.strip()
+        if key and is_zz_key(key) and key not in found:
+            found.append(key)
+    return ", ".join(found)
+
+
 def extract_jira_keys(*texts: str) -> str:
     found: list[str] = []
     for text in texts:
         for item in JIRA_KEY_RE.findall(text or ""):
-            if item not in found:
+            if is_zz_key(item) and item not in found:
                 found.append(item)
     return ", ".join(found)
 
@@ -27,7 +40,7 @@ def parse_jira_issues(raw: str) -> list[dict[str, str]]:
     try:
         data = json.loads(raw)
         if isinstance(data, list):
-            return data
+            return [item for item in data if is_zz_key(str(item.get("key") or ""))]
     except json.JSONDecodeError:
         pass
     return [{"key": "", "summary": raw, "status": "", "url": ""}]
@@ -89,7 +102,7 @@ async def fetch_issue(client: httpx.AsyncClient, base: str, username: str, passw
 
 
 async def resolve_jira_issues(db: Session, keys_text: str) -> str:
-    keys = [item.strip() for item in (keys_text or "").replace("，", ",").split(",") if item.strip()]
+    keys = [item.strip() for item in filter_zz_keys(keys_text).split(",") if item.strip()]
     if not keys:
         return ""
     base, username, password = jira_auth(db)

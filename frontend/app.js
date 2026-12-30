@@ -13,6 +13,8 @@ const state = {
   viewStart: null,
   selectedNodeId: null,
   linking: null,
+  detailNodeId: null,
+  detailRepoFilter: "",
 };
 
 const els = {
@@ -520,11 +522,18 @@ function openBaselineModal(baseline = null) {
   }
 }
 
-function openNodeModal(baselineId, node = null, presetDate = "") {
+function nextNodeOnBaseline(node) {
+  const siblings = nodesOnBaseline(node.baseline_id);
+  const index = siblings.findIndex((item) => item.id === node.id);
+  if (index < 0 || index + 1 >= siblings.length) return null;
+  return siblings[index + 1];
+}
+
+function openNodeModal(baselineId, node = null, presetDate = "", options = {}) {
   const baseline = baselineById(baselineId);
   openModal(`
     <h2>${node ? "编辑节点" : "添加节点"} · ${escapeHtml(baseline?.name || "")}</h2>
-    <p class="hint">保存后会按发版时间自动排序。插在已有节点中间时，后续节点会按时间重新排列。</p>
+    <p class="hint">${options.hint || "保存后会按发版时间自动排序。插在已有节点中间时，后续节点会按时间重新排列。"}</p>
     <form id="nodeForm" class="form-grid">
       ${field("software_version", "软件版本号，例如 48.g2", node?.software_version || "")}
       ${field("hardware_version", "硬件版本号", node?.hardware_version || "")}
@@ -554,26 +563,75 @@ function openNodeModal(baselineId, node = null, presetDate = "") {
       notes: data.notes || "",
     };
     try {
+      let saved = node;
       if (node) {
-        await api(`/api/nodes/${node.id}`, { method: "PATCH", body: JSON.stringify(payload) });
+        saved = await api(`/api/nodes/${node.id}`, { method: "PATCH", body: JSON.stringify(payload) });
       } else {
-        await api("/api/nodes", { method: "POST", body: JSON.stringify(payload) });
+        saved = await api("/api/nodes", { method: "POST", body: JSON.stringify(payload) });
       }
       closeModal();
       await loadAll();
+      if (typeof options.onSaved === "function") {
+        await options.onSaved(saved);
+      }
     } catch (err) {
       alert(err.message);
     }
   };
 }
 
+function isZzKey(key) {
+  return String(key || "").trim().toUpperCase().startsWith("ZZ");
+}
+
+function mapDisplayName(name) {
+  const raw = String(name || "").trim();
+  if (!raw) return "";
+  const mapping = (state.settings && state.settings.name_map) || {};
+  if (mapping[raw]) return mapping[raw];
+  const found = Object.entries(mapping).find(([key]) => key.toLowerCase() === raw.toLowerCase());
+  return found ? found[1] : raw;
+}
+
+function mapNamesInText(text) {
+  let result = String(text || "");
+  if (!result) return "";
+  const entries = Object.entries((state.settings && state.settings.name_map) || {}).sort(
+    (a, b) => b[0].length - a[0].length
+  );
+  for (const [english, chinese] of entries) {
+    if (!english) continue;
+    result = result.split(english).join(chinese);
+  }
+  return result;
+}
+
+function pipelineLabel(status) {
+  const labels = {
+    success: "成功",
+    failed: "失败",
+    running: "运行中",
+    pending: "等待中",
+    canceled: "已取消",
+    cancelled: "已取消",
+    skipped: "已跳过",
+    manual: "待手动",
+    created: "已创建",
+  };
+  return labels[status] || status || "未同步";
+}
+
+function statusLabel(status) {
+  return { pending_review: "待 Review", review_done: "Review 完成", merged: "合入完成" }[status] || status;
+}
+
 function parseJiraIssues(raw) {
   if (!raw) return [];
   try {
     const data = JSON.parse(raw);
-    if (Array.isArray(data)) return data;
+    if (Array.isArray(data)) return data.filter((item) => isZzKey(item.key));
   } catch (_err) {
-    return [{ key: "", summary: raw, status: "", url: "" }];
+    return [];
   }
   return [];
 }
@@ -604,14 +662,23 @@ function changeTable(list) {
               return item.url ? `<a href="${escapeHtml(item.url)}" target="_blank" rel="noreferrer">${text}</a>` : text;
             })
             .join("<br>")
-        : escapeHtml(jiraIssueText(mr));
+        : escapeHtml(jiraIssueText(mr) === "未查询" ? "无" : jiraIssueText(mr));
+      const zzKeys = String(mr.jira_keys || "")
+        .split(/[,，]/)
+        .map((item) => item.trim())
+        .filter(isZzKey)
+        .join(", ");
       return `<tr>
         <td>${escapeHtml(mr.title || mr.content || "未命名 MR")}</td>
+        <td>${escapeHtml(mr.repo_name || "未分仓")}</td>
         <td>${escapeHtml(mr.target_branch || "未填")}</td>
-        <td>${escapeHtml(mr.owner || mr.people || "未填")}</td>
+        <td>${escapeHtml(mapDisplayName(mr.owner) || mapNamesInText(mr.people) || "未填")}</td>
         <td>${mr.url ? `<a href="${escapeHtml(mr.url)}" target="_blank" rel="noreferrer">${escapeHtml(mr.url)}</a>` : "未填写"}</td>
-        <td>${escapeHtml(mr.related_issues || mr.jira_keys || "无")}</td>
+        <td>${escapeHtml(mr.related_issues || zzKeys || "无")}</td>
         <td>${jiraHtml}</td>
+        <td>${escapeHtml(pipelineLabel(mr.pipeline_status))}</td>
+        <td>${mr.liked ? `已点赞${mr.liked_by ? " · " + escapeHtml(mapNamesInText(mr.liked_by)) : ""}` : "未点赞"}</td>
+        <td>${escapeHtml(statusLabel(mr.status))}</td>
       </tr>`;
     })
     .join("");
@@ -620,11 +687,15 @@ function changeTable(list) {
       <thead>
         <tr>
           <th>MR标题</th>
+          <th>关联仓库</th>
           <th>目标分支</th>
           <th>负责人</th>
           <th>MR连接</th>
           <th>关联的问题单号</th>
           <th>Jira问题</th>
+          <th>CI</th>
+          <th>点赞</th>
+          <th>状态</th>
         </tr>
       </thead>
       <tbody>${rows}</tbody>
@@ -638,14 +709,17 @@ function mrCards(list) {
     .map(
       (mr) => `<div class="mr-card" data-mr-id="${mr.id}">
         <strong>${escapeHtml(mr.content || mr.title || "未命名 MR")}</strong>
-        <div class="mr-meta">人员：${escapeHtml(mr.people || "未填写")}</div>
+        <div class="mr-meta">仓库：${escapeHtml(mr.repo_name || "未分仓")}</div>
+        <div class="mr-meta">人员：${escapeHtml(mapNamesInText(mr.people) || mapDisplayName(mr.owner) || "未填写")}</div>
         <div class="mr-meta">关联问题：${escapeHtml(mr.related_issues || "无")}</div>
+        <div class="mr-meta">CI：${escapeHtml(pipelineLabel(mr.pipeline_status))} ／ 点赞：${mr.liked ? "已点赞" : "未点赞"}</div>
         <div class="mr-meta">MR：${mr.url ? `<a href="${escapeHtml(mr.url)}" target="_blank" rel="noreferrer">${escapeHtml(mr.url)}</a>` : "未填写链接"}</div>
         ${mr.sync_error ? `<div class="mr-meta">同步：${escapeHtml(mr.sync_error)}</div>` : ""}
         <div class="mr-meta">
           <button class="btn" data-mr-status="pending_review">待 Review</button>
           <button class="btn" data-mr-status="review_done">Review 完成</button>
           <button class="btn" data-mr-status="merged">合入完成</button>
+          <button class="btn" data-mr-move-next="1">转到下一节点</button>
           <button class="btn danger" data-mr-del="1">删除</button>
         </div>
       </div>`
@@ -653,64 +727,106 @@ function mrCards(list) {
     .join("");
 }
 
+function repoOptions(repos, selected) {
+  const options = [`<option value="">未分仓</option>`];
+  for (const repo of repos || []) {
+    const mark = repo.name === selected ? "selected" : "";
+    options.push(`<option value="${escapeHtml(repo.name)}" ${mark}>${escapeHtml(repo.name)}</option>`);
+  }
+  return options.join("");
+}
+
+function repoPanel(node, selected) {
+  const repos = node.repos || [];
+  const chips = [
+    `<button type="button" class="repo-chip ${selected ? "" : "active"}" data-repo-filter="">全部仓库</button>`,
+    ...repos.map(
+      (repo) => `<div class="repo-chip-wrap">
+        <button type="button" class="repo-chip ${selected === repo.name ? "active" : ""}" data-repo-filter="${escapeHtml(repo.name)}">${escapeHtml(repo.name)}</button>
+        <button type="button" class="repo-del" data-repo-del="${repo.id}" title="删除仓库">×</button>
+      </div>`
+    ),
+  ].join("");
+  return `<div class="repo-list">${chips || `<div class="empty">尚未关联仓库</div>`}</div>
+    <form id="repoForm" class="repo-form">
+      <input name="name" placeholder="例如 safety、safety shadow、vehicle confirm" />
+      <button class="btn primary" type="submit">添加仓库</button>
+    </form>`;
+}
+
 async function openNodeDetail(nodeId) {
   const node = await api(`/api/nodes/${nodeId}`);
   const baseline = baselineById(node.baseline_id);
-  const pending = node.merge_requests.filter((m) => m.status === "pending_review");
-  const reviewed = node.merge_requests.filter((m) => m.status === "review_done");
-  const merged = node.merge_requests.filter((m) => m.status === "merged");
+  if (state.detailNodeId !== node.id) {
+    state.detailNodeId = node.id;
+    state.detailRepoFilter = "";
+  }
+  const selectedRepo = state.detailRepoFilter;
+  const visibleMrs = selectedRepo
+    ? node.merge_requests.filter((m) => m.repo_name === selectedRepo)
+    : node.merge_requests;
+  const pending = visibleMrs.filter((m) => m.status === "pending_review");
+  const reviewed = visibleMrs.filter((m) => m.status === "review_done");
+  const merged = visibleMrs.filter((m) => m.status === "merged");
   openModal(`
     <h2>${escapeHtml(baseline?.name || "")} · ${escapeHtml(node.software_version)}</h2>
     <p class="hint">冻结 ${node.freeze_date || "未填"} ／ 发版 ${node.release_date || "TBD"} ／ 硬件 ${escapeHtml(node.hardware_version || "未填")}</p>
-    <div class="mr-board">
+    <div class="node-page">
       <section class="mr-section plan">
-        <h3>1. 计划合入内容</h3>
+        <h3>计划合入内容</h3>
         <form id="planForm">
           <label class="field full"><textarea name="planned_merge_content">${escapeHtml(node.planned_merge_content || "")}</textarea></label>
           <div class="modal-actions"><button class="btn primary" type="submit">保存计划</button></div>
         </form>
       </section>
-      <section class="mr-section pending">
-        <h3>2. MR 待 Review</h3>
-        ${mrCards(pending)}
+      <section class="repo-panel">
+        <h3>关联仓库</h3>
+        <p class="hint">按仓库拆分本节点变更，例如 safety、safety shadow、vehicle confirm、traffic land。点击仓库可筛选下方表格。</p>
+        ${repoPanel(node, selectedRepo)}
       </section>
-      <section class="mr-section reviewed">
-        <h3>3. MR Review 完成</h3>
-        ${mrCards(reviewed)}
-      </section>
-      <section class="mr-section merged">
-        <h3>4. 合入完成</h3>
-        ${mrCards(merged)}
-      </section>
-      <section class="mr-section plan">
-        <h3>登记 MR</h3>
-        <form id="mrForm" class="inline-form">
-          <label class="field full">MR 链接<input name="url" placeholder="https://gitlab.example.com/group/project/-/merge_requests/12" /></label>
-          <label class="field">MR 标题<input name="title" /></label>
-          <label class="field">目标分支<input name="target_branch" placeholder="release/asd-5.0" /></label>
-          <label class="field">负责人<input name="owner" placeholder="负责人" /></label>
-          <label class="field">关联问题单号<input name="related_issues" placeholder="#123, ASD-128" /></label>
-          <label class="field">Jira 问题单号<input name="jira_keys" placeholder="ASD-128, ASD-141" /></label>
-          <label class="field">初始状态
-            <select name="status">
-              <option value="pending_review">待 Review</option>
-              <option value="review_done">Review 完成</option>
-              <option value="merged">合入完成</option>
-            </select>
-          </label>
-          <div class="modal-actions full"><button class="btn primary" type="submit">添加并尝试同步 GitLab / Jira</button></div>
-        </form>
-      </section>
-      <section class="mr-section plan" id="changeTableSection">
-        <h3>5. 变更记录表</h3>
-        <p class="hint">下滑查看本节点全部 MR。表格包含标题、目标分支、负责人、链接、问题单号和 Jira 问题。</p>
-        <div class="change-actions">
-          <button class="btn" id="exportNodeBtn" type="button">导出本节点</button>
-          <button class="btn" id="importNodeBtn" type="button">导入到本节点</button>
-          <button class="btn" id="refreshJiraBtn" type="button">刷新 Jira 问题</button>
-        </div>
-        ${changeTable(node.merge_requests)}
-      </section>
+    </div>
+    <div class="page-split">变更记录</div>
+    <div class="table-page">
+      <div class="mr-board">
+        <section class="mr-section pending">
+          <h3>MR 待 Review</h3>
+          ${mrCards(pending)}
+        </section>
+        <section class="mr-section reviewed">
+          <h3>MR Review 完成</h3>
+          ${mrCards(reviewed)}
+        </section>
+        <section class="mr-section merged">
+          <h3>合入完成</h3>
+          ${mrCards(merged)}
+        </section>
+        <section class="mr-section plan">
+          <h3>登记 MR</h3>
+          <p class="hint">新添加的 MR 默认是待 Review。同步后会读取 CI、点赞和合入状态；点赞视为 Review 完成，merged 视为合入。</p>
+          <form id="mrForm" class="inline-form">
+            <label class="field full">MR 链接<input name="url" placeholder="https://gitlab.example.com/group/project/-/merge_requests/12" /></label>
+            <label class="field">MR 标题<input name="title" /></label>
+            <label class="field">关联仓库
+              <select name="repo_name">${repoOptions(node.repos, selectedRepo)}</select>
+            </label>
+            <label class="field">目标分支<input name="target_branch" placeholder="release/asd-5.0" /></label>
+            <label class="field">负责人<input name="owner" placeholder="负责人" /></label>
+            <label class="field">关联问题单号<input name="related_issues" placeholder="#123" /></label>
+            <label class="field">Jira 问题单号<input name="jira_keys" placeholder="ZZ-128, ZZ-141" /></label>
+            <div class="modal-actions full"><button class="btn primary" type="submit">添加并尝试同步 GitLab / Jira</button></div>
+          </form>
+        </section>
+        <section class="mr-section table-section" id="changeTableSection">
+          <h3>变更记录表${selectedRepo ? " · " + escapeHtml(selectedRepo) : ""}</h3>
+          <p class="hint">本表与上方关联仓库分开显示。仅保留 ZZ 开头的 Jira 问题，其余问题单会被忽略。</p>
+          <div class="change-actions">
+            <button class="btn" id="exportNodeBtn" type="button">导出本节点</button>
+            <button class="btn" id="importNodeBtn" type="button">导入到本节点</button>
+            <button class="btn" id="refreshJiraBtn" type="button">刷新 Jira 问题</button>
+          </div>
+          ${changeTable(visibleMrs)}
+        </section>
+      </div>
     </div>
     <div class="modal-actions">
       <button class="btn" id="editNodeBtn">编辑节点</button>
@@ -728,6 +844,35 @@ async function openNodeDetail(nodeId) {
     await loadAll();
     await openNodeDetail(node.id);
   };
+  document.getElementById("repoForm").onsubmit = async (event) => {
+    event.preventDefault();
+    const data = readForm(event.target);
+    try {
+      await api(`/api/nodes/${node.id}/repos`, { method: "POST", body: JSON.stringify({ name: data.name }) });
+      await openNodeDetail(node.id);
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+  els.modalBox.querySelectorAll("[data-repo-filter]").forEach((btn) => {
+    btn.onclick = async () => {
+      state.detailRepoFilter = btn.dataset.repoFilter || "";
+      await openNodeDetail(node.id);
+    };
+  });
+  els.modalBox.querySelectorAll("[data-repo-del]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await api(`/api/repos/${btn.dataset.repoDel}`, { method: "DELETE" });
+        if (state.detailRepoFilter && !(node.repos || []).some((repo) => String(repo.id) !== String(btn.dataset.repoDel) && repo.name === state.detailRepoFilter)) {
+          state.detailRepoFilter = "";
+        }
+        await openNodeDetail(node.id);
+      } catch (err) {
+        alert(err.message);
+      }
+    };
+  });
   document.getElementById("mrForm").onsubmit = async (event) => {
     event.preventDefault();
     const data = readForm(event.target);
@@ -773,6 +918,35 @@ async function openNodeDetail(nodeId) {
       await openNodeDetail(node.id);
     };
   });
+  els.modalBox.querySelectorAll("[data-mr-move-next]").forEach((btn) => {
+    btn.onclick = async () => {
+      const card = btn.closest("[data-mr-id]");
+      await moveMrToNextNode(Number(card.dataset.mrId), node);
+    };
+  });
+}
+
+async function moveMrToNextNode(mrId, node, targetNodeId = null) {
+  try {
+    const result = await api(`/api/mrs/${mrId}/move-next`, {
+      method: "POST",
+      body: JSON.stringify(targetNodeId ? { node_id: targetNodeId } : {}),
+    });
+    if (!result.moved) {
+      alert("没有下一个节点，请先配置新节点。");
+      openNodeModal(node.baseline_id, null, node.release_date || "", {
+        hint: "当前节点没有下一个节点。保存后会把这条 MR 转到新节点。",
+        onSaved: async (created) => {
+          await moveMrToNextNode(mrId, node, created.id);
+        },
+      });
+      return;
+    }
+    await loadAll();
+    await openNodeDetail(node.id);
+  } catch (err) {
+    alert(err.message);
+  }
 }
 
 function openBranchOutModal(fromNode) {
@@ -892,11 +1066,66 @@ function pickImportFile(nodeId = null) {
   input.click();
 }
 
+function nameMapRows(mapping) {
+  const entries = Object.entries(mapping || {});
+  if (!entries.length) {
+    return `<div class="name-map-row">
+      <input data-map-en placeholder="英文名，例如 Zhang San" />
+      <input data-map-zh placeholder="中文名，例如 张三" />
+      <button type="button" class="btn" data-map-del="1">删除</button>
+    </div>`;
+  }
+  return entries
+    .map(
+      ([english, chinese]) => `<div class="name-map-row">
+        <input data-map-en value="${escapeHtml(english)}" placeholder="英文名" />
+        <input data-map-zh value="${escapeHtml(chinese)}" placeholder="中文名" />
+        <button type="button" class="btn" data-map-del="1">删除</button>
+      </div>`
+    )
+    .join("");
+}
+
+function collectNameMap() {
+  const mapping = {};
+  document.querySelectorAll("#nameMapList .name-map-row").forEach((row) => {
+    const english = (row.querySelector("[data-map-en]")?.value || "").trim();
+    const chinese = (row.querySelector("[data-map-zh]")?.value || "").trim();
+    if (english && chinese) mapping[english] = chinese;
+  });
+  return mapping;
+}
+
+function bindNameMapEditor() {
+  const list = document.getElementById("nameMapList");
+  document.getElementById("addNameMapBtn").onclick = () => {
+    list.insertAdjacentHTML(
+      "beforeend",
+      `<div class="name-map-row">
+        <input data-map-en placeholder="英文名，例如 Zhang San" />
+        <input data-map-zh placeholder="中文名，例如 张三" />
+        <button type="button" class="btn" data-map-del="1">删除</button>
+      </div>`
+    );
+    bindNameMapDeletes();
+  };
+  bindNameMapDeletes();
+}
+
+function bindNameMapDeletes() {
+  document.querySelectorAll("[data-map-del]").forEach((btn) => {
+    btn.onclick = () => {
+      const row = btn.closest(".name-map-row");
+      if (row) row.remove();
+    };
+  });
+}
+
 function openSettings() {
   const s = state.settings || {};
   openModal(`
     <h2>系统设置</h2>
-    <p class="hint">GitLab 用于同步 MR 状态；Jira 用于按问题单号查询问题标题和状态。</p>
+    <p class="hint">GitLab 用于同步 MR 状态；Jira 用于按问题单号查询问题标题和状态。英文名映射会在显示时转成中文名。</p>
     <form id="settingsForm" class="form-grid">
       ${field("gitlab_url", "GitLab 地址", s.gitlab_url || "", "url", 'placeholder="https://gitlab.example.com"')}
       ${field("gitlab_token", "Personal Access Token", "", "password", 'placeholder="留空则保持原 Token"')}
@@ -906,6 +1135,12 @@ function openSettings() {
       ${field("jira_username", "Jira 用户名", s.jira_username || "")}
       ${field("jira_password", "Jira 密码", "", "password", 'placeholder="留空则保持原密码"')}
       <div class="full hint">当前 Jira 密码：${s.jira_password_set ? escapeHtml(s.jira_password_masked) : "未设置"}</div>
+      <div class="full name-map-box">
+        <h3>英文名 / 中文名映射</h3>
+        <p class="hint">MR 提交人如果是英文名，显示时会按这里的配置改成中文名。</p>
+        <div id="nameMapList">${nameMapRows(s.name_map)}</div>
+        <button type="button" class="btn" id="addNameMapBtn">增加映射</button>
+      </div>
       <div class="modal-actions full">
         <button type="button" class="btn" id="testGitlabBtn">测试 GitLab</button>
         <button type="button" class="btn" id="testJiraBtn">测试 Jira</button>
@@ -914,6 +1149,7 @@ function openSettings() {
       </div>
     </form>
   `);
+  bindNameMapEditor();
   document.getElementById("settingsForm").onsubmit = async (event) => {
     event.preventDefault();
     const data = readForm(event.target);
@@ -926,6 +1162,7 @@ function openSettings() {
         jira_url: data.jira_url,
         jira_username: data.jira_username,
         jira_password: data.jira_password || null,
+        name_map: collectNameMap(),
       }),
     });
     closeModal();

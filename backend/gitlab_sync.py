@@ -88,38 +88,38 @@ def gitlab_headers(token: str) -> dict[str, str]:
     return {"PRIVATE-TOKEN": token, "Accept": "application/json"}
 
 
-def map_mr_status(mr: dict[str, Any], approvals: dict[str, Any] | None) -> str:
+LIKE_NAMES = {"thumbsup", "+1", "thumbs_up", "thumbup"}
+
+
+def pipeline_status_from_mr(mr: dict[str, Any]) -> str:
+    for key in ("head_pipeline", "pipeline"):
+        item = mr.get(key) or {}
+        if isinstance(item, dict) and item.get("status"):
+            return str(item.get("status") or "")
+    return ""
+
+
+def likes_from_awards(awards: list[Any] | None) -> list[str]:
+    names: list[str] = []
+    for item in awards or []:
+        if not isinstance(item, dict):
+            continue
+        if (item.get("name") or "").lower() not in LIKE_NAMES:
+            continue
+        user = item.get("user") or {}
+        name = ""
+        if isinstance(user, dict):
+            name = user.get("name") or user.get("username") or ""
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def map_mr_status(mr: dict[str, Any], liked: bool = False) -> str:
     state = (mr.get("state") or "").lower()
     if state == "merged":
         return "merged"
-    if state in {"closed", "locked"}:
-        return "pending_review"
-
-    approved = False
-    if approvals:
-        if approvals.get("approved") is True:
-            approved = True
-        left = approvals.get("approvals_left")
-        required = approvals.get("approvals_required")
-        if required and left == 0:
-            approved = True
-        approved_by = approvals.get("approved_by") or []
-        if approved_by and (left in (None, 0)):
-            approved = True
-
-    if mr.get("approved") is True:
-        approved = True
-
-    reviewers = mr.get("reviewers") or []
-    if reviewers and all((r.get("state") == "reviewed") or r.get("approved") for r in reviewers if isinstance(r, dict)):
-        approved = True
-
-    detailed = (mr.get("detailed_merge_status") or "").lower()
-    if detailed in {"mergeable", "can_be_merged"} and (mr.get("blocking_discussions_resolved") is True):
-        if approved or not reviewers:
-            approved = True
-
-    return "review_done" if approved else "pending_review"
+    return "review_done" if liked else "pending_review"
 
 
 def people_from_mr(mr: dict[str, Any]) -> str:
@@ -147,23 +147,42 @@ async def test_gitlab(gitlab_url: str, token: str) -> dict[str, Any]:
         return {"ok": True, "message": f"已连接：{data.get('name') or data.get('username')}"}
 
 
-async def fetch_mr(client: httpx.AsyncClient, base: str, token: str, project: str, iid: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+async def fetch_mr(
+    client: httpx.AsyncClient, base: str, token: str, project: str, iid: int
+) -> tuple[dict[str, Any], list[Any], str]:
     encoded = quote(project, safe="")
     headers = gitlab_headers(token)
     mr_resp = await client.get(f"{base}/api/v4/projects/{encoded}/merge_requests/{iid}", headers=headers)
     mr_resp.raise_for_status()
     mr = mr_resp.json()
-    approvals = None
+
+    awards: list[Any] = []
     try:
-        appr_resp = await client.get(
-            f"{base}/api/v4/projects/{encoded}/merge_requests/{iid}/approvals",
+        award_resp = await client.get(
+            f"{base}/api/v4/projects/{encoded}/merge_requests/{iid}/award_emoji",
             headers=headers,
         )
-        if appr_resp.status_code < 400:
-            approvals = appr_resp.json()
+        if award_resp.status_code < 400:
+            data = award_resp.json()
+            if isinstance(data, list):
+                awards = data
     except httpx.HTTPError:
-        approvals = None
-    return mr, approvals
+        awards = []
+
+    pipeline_status = pipeline_status_from_mr(mr)
+    if not pipeline_status:
+        try:
+            pipe_resp = await client.get(
+                f"{base}/api/v4/projects/{encoded}/merge_requests/{iid}/pipelines",
+                headers=headers,
+            )
+            if pipe_resp.status_code < 400:
+                pipes = pipe_resp.json()
+                if isinstance(pipes, list) and pipes and isinstance(pipes[0], dict):
+                    pipeline_status = str(pipes[0].get("status") or "")
+        except httpx.HTTPError:
+            pipeline_status = pipeline_status or ""
+    return mr, awards, pipeline_status
 
 
 async def sync_one(db: Session, item: MergeRequest, default_base: str, token: str) -> None:
@@ -177,7 +196,9 @@ async def sync_one(db: Session, item: MergeRequest, default_base: str, token: st
 
     try:
         async with httpx.AsyncClient(timeout=20.0, verify=False) as client:
-            mr, approvals = await fetch_mr(client, base, token, project, int(iid))
+            mr, awards, pipeline_status = await fetch_mr(client, base, token, project, int(iid))
+        liked_names = likes_from_awards(awards)
+        liked = bool(liked_names) or int(mr.get("upvotes") or 0) > 0
         item.gitlab_project = project
         item.gitlab_iid = int(iid)
         item.title = mr.get("title") or item.title
@@ -185,14 +206,20 @@ async def sync_one(db: Session, item: MergeRequest, default_base: str, token: st
         item.people = people_from_mr(mr) or item.people
         item.owner = owner_from_mr(mr) or item.owner
         item.target_branch = mr.get("target_branch") or item.target_branch
+        item.pipeline_status = pipeline_status
+        item.liked = 1 if liked else 0
+        item.liked_by = ", ".join(liked_names)
         item.related_issues = extract_issues(mr.get("title") or "", mr.get("description") or "") or item.related_issues
-        from jira_sync import extract_jira_keys, resolve_jira_issues
+        from jira_sync import extract_jira_keys, filter_zz_keys, resolve_jira_issues
 
-        item.jira_keys = extract_jira_keys(mr.get("title") or "", mr.get("description") or "") or item.jira_keys
+        extracted = extract_jira_keys(mr.get("title") or "", mr.get("description") or "")
+        item.jira_keys = extracted or filter_zz_keys(item.jira_keys)
         if item.jira_keys:
             item.jira_issues = await resolve_jira_issues(db, item.jira_keys)
+        else:
+            item.jira_issues = ""
         item.url = mr.get("web_url") or item.url
-        item.status = map_mr_status(mr, approvals)
+        item.status = map_mr_status(mr, liked)
         item.last_synced_at = datetime.utcnow()
         item.sync_error = ""
     except Exception as exc:  # noqa: BLE001

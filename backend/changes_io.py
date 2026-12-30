@@ -6,7 +6,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session, joinedload
 
-from jira_sync import format_jira_issues, parse_jira_issues
+from jira_sync import filter_zz_keys, format_jira_issues, parse_jira_issues
 from models import Baseline, MergeRequest, Node
 
 EXPORT_HEADERS = [
@@ -16,11 +16,14 @@ EXPORT_HEADERS = [
     "发版时间",
     "MR标题",
     "目标分支",
+    "关联仓库",
     "负责人",
     "MR连接",
     "关联问题单号",
     "Jira问题单号",
     "Jira问题",
+    "CI状态",
+    "点赞",
     "状态",
 ]
 
@@ -52,11 +55,14 @@ def change_rows(db: Session, node_id: int | None = None) -> list[dict[str, str]]
                 "发版时间": (node.release_date or "TBD") if node else "",
                 "MR标题": mr.title or mr.content,
                 "目标分支": mr.target_branch,
+                "关联仓库": mr.repo_name,
                 "负责人": mr.owner or mr.people,
                 "MR连接": mr.url,
                 "关联问题单号": mr.related_issues,
-                "Jira问题单号": mr.jira_keys,
-                "Jira问题": format_jira_issues(parse_jira_issues(mr.jira_issues)) or mr.jira_issues,
+                "Jira问题单号": filter_zz_keys(mr.jira_keys),
+                "Jira问题": format_jira_issues(parse_jira_issues(mr.jira_issues)),
+                "CI状态": mr.pipeline_status,
+                "点赞": "是" if mr.liked else "否",
                 "状态": STATUS_LABEL.get(mr.status, mr.status),
             }
         )
@@ -103,8 +109,6 @@ def import_csv(db: Session, content: str, default_node_id: int | None = None) ->
         if node is None:
             errors.append(f"第 {index} 行找不到对应节点")
             continue
-        status_text = row.get("状态") or "待 Review"
-        status = STATUS_VALUE.get(status_text, status_text if status_text in STATUS_LABEL else "pending_review")
         jira_summary = row.get("Jira问题") or ""
         db.add(
             MergeRequest(
@@ -114,11 +118,12 @@ def import_csv(db: Session, content: str, default_node_id: int | None = None) ->
                 owner=row.get("负责人", ""),
                 people=row.get("负责人", ""),
                 target_branch=row.get("目标分支", ""),
+                repo_name=row.get("关联仓库", ""),
                 url=url,
                 related_issues=row.get("关联问题单号", ""),
-                jira_keys=row.get("Jira问题单号", ""),
+                jira_keys=filter_zz_keys(row.get("Jira问题单号", "")),
                 jira_issues=jira_summary,
-                status=status,
+                status="pending_review",
             )
         )
         created += 1

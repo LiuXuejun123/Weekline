@@ -1,6 +1,6 @@
 from sqlalchemy.orm import Session
 
-from models import Baseline, Connection, MergeRequest, Node
+from models import Baseline, Connection, MergeRequest, Node, NodeRepo
 
 
 DEMO_BASELINES = [
@@ -104,8 +104,9 @@ def seed_if_empty(db: Session) -> None:
                 owner="张工",
                 target_branch="release/asd-5.0",
                 related_issues="#128, #141",
-                jira_keys="ASD-128, ASD-141",
-                jira_issues='[{"key":"ASD-128","summary":"感知模型 5.1 漏检问题","status":"处理中","url":""},{"key":"ASD-141","summary":"夜间场景召回不足","status":"待验证","url":""}]',
+                repo_name="safety",
+                jira_keys="ZZ-128, ZZ-141",
+                jira_issues='[{"key":"ZZ-128","summary":"感知模型 5.1 漏检问题","status":"处理中","url":""},{"key":"ZZ-141","summary":"夜间场景召回不足","status":"待验证","url":""}]',
                 url="https://gitlab.example.com/asd/perception/-/merge_requests/86",
                 status="pending_review",
             ),
@@ -117,8 +118,9 @@ def seed_if_empty(db: Session) -> None:
                 owner="王工",
                 target_branch="release/asd-5.0",
                 related_issues="#133",
-                jira_keys="ASD-133",
-                jira_issues='[{"key":"ASD-133","summary":"路口博弈策略更新","status":"已解决","url":""}]',
+                repo_name="vehicle confirm",
+                jira_keys="ZZ-133",
+                jira_issues='[{"key":"ZZ-133","summary":"路口博弈策略更新","status":"已解决","url":""}]',
                 url="https://gitlab.example.com/asd/planning/-/merge_requests/54",
                 status="review_done",
             ),
@@ -130,11 +132,20 @@ def seed_if_empty(db: Session) -> None:
                 owner="陈工",
                 target_branch="release/asd-5.0",
                 related_issues="#119",
-                jira_keys="ASD-119",
-                jira_issues='[{"key":"ASD-119","summary":"诊断日志字段不统一","status":"关闭","url":""}]',
+                repo_name="traffic land",
+                jira_keys="ZZ-119",
+                jira_issues='[{"key":"ZZ-119","summary":"诊断日志字段不统一","status":"关闭","url":""}]',
                 url="https://gitlab.example.com/asd/diag/-/merge_requests/21",
                 status="merged",
             ),
+        ]
+    )
+    db.add_all(
+        [
+            NodeRepo(node_id=demo_node.id, name="safety"),
+            NodeRepo(node_id=demo_node.id, name="safety shadow"),
+            NodeRepo(node_id=demo_node.id, name="vehicle confirm"),
+            NodeRepo(node_id=demo_node.id, name="traffic land"),
         ]
     )
     db.commit()

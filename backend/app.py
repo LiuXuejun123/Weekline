@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -10,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from db import Base, SessionLocal, engine, get_db
@@ -23,8 +25,8 @@ from gitlab_sync import (
     sync_one,
     test_gitlab,
 )
-from jira_sync import extract_jira_keys, jira_settings_out, resolve_jira_issues, test_jira
-from models import Baseline, Connection, MergeRequest, Node
+from jira_sync import extract_jira_keys, filter_zz_keys, jira_settings_out, parse_jira_issues, resolve_jira_issues, test_jira
+from models import Baseline, Connection, MergeRequest, Node, NodeRepo
 from schemas import (
     BaselineIn,
     BaselineOut,
@@ -33,10 +35,13 @@ from schemas import (
     ConnectionIn,
     ConnectionOut,
     MergeRequestIn,
+    MergeRequestMoveIn,
     MergeRequestOut,
     MergeRequestUpdate,
     NodeIn,
     NodeOut,
+    NodeRepoIn,
+    NodeRepoOut,
     NodeUpdate,
     SettingsIn,
     SettingsOut,
@@ -55,40 +60,117 @@ def backfill_demo_changes(db: Session) -> None:
         "感知模型 5.1 合入": {
             "owner": "张工",
             "target_branch": "release/asd-5.0",
-            "jira_keys": "ASD-128, ASD-141",
-            "jira_issues": '[{"key":"ASD-128","summary":"感知模型 5.1 漏检问题","status":"处理中","url":""},{"key":"ASD-141","summary":"夜间场景召回不足","status":"待验证","url":""}]',
+            "jira_keys": "ZZ-128, ZZ-141",
+            "jira_issues": '[{"key":"ZZ-128","summary":"感知模型 5.1 漏检问题","status":"处理中","url":""},{"key":"ZZ-141","summary":"夜间场景召回不足","status":"待验证","url":""}]',
+            "repo_name": "safety",
         },
         "规划控制策略更新": {
             "owner": "王工",
             "target_branch": "release/asd-5.0",
-            "jira_keys": "ASD-133",
-            "jira_issues": '[{"key":"ASD-133","summary":"路口博弈策略更新","status":"已解决","url":""}]',
+            "jira_keys": "ZZ-133",
+            "jira_issues": '[{"key":"ZZ-133","summary":"路口博弈策略更新","status":"已解决","url":""}]',
+            "repo_name": "vehicle confirm",
         },
         "诊断日志格式统一": {
             "owner": "陈工",
             "target_branch": "release/asd-5.0",
-            "jira_keys": "ASD-119",
-            "jira_issues": '[{"key":"ASD-119","summary":"诊断日志字段不统一","status":"关闭","url":""}]',
+            "jira_keys": "ZZ-119",
+            "jira_issues": '[{"key":"ZZ-119","summary":"诊断日志字段不统一","status":"关闭","url":""}]',
+            "repo_name": "traffic land",
         },
     }
     changed = False
     for title, values in samples.items():
         rows = db.query(MergeRequest).filter(MergeRequest.title == title).all()
         for row in rows:
-            if row.jira_keys:
+            keys = (row.jira_keys or "").upper()
+            if row.jira_keys and "ZZ-" in keys:
+                if not row.repo_name and values.get("repo_name"):
+                    row.repo_name = values["repo_name"]
+                    changed = True
                 continue
             for key, value in values.items():
                 setattr(row, key, value)
             changed = True
+    for row in db.query(MergeRequest).all():
+        filtered = filter_zz_keys(row.jira_keys)
+        if filtered != (row.jira_keys or ""):
+            row.jira_keys = filtered
+            if not filtered:
+                row.jira_issues = ""
+            changed = True
+        if row.jira_issues:
+            issues = parse_jira_issues(row.jira_issues)
+            cleaned = json.dumps(issues, ensure_ascii=False) if issues and all(item.get("key") for item in issues) else ""
+            if cleaned != row.jira_issues:
+                row.jira_issues = cleaned
+                changed = True
+    demo_node = (
+        db.query(Node)
+        .join(Baseline)
+        .filter(Baseline.name == "ASD 5.0", Node.software_version == "V51.5-demo")
+        .first()
+    )
+    if demo_node and not demo_node.repos:
+        for name in ("safety", "safety shadow", "vehicle confirm", "traffic land"):
+            db.add(NodeRepo(node_id=demo_node.id, name=name))
+        changed = True
     if changed:
         db.commit()
+
+
+def get_name_map(db: Session) -> dict[str, str]:
+    raw = get_setting(db, "name_map", "{}")
+    try:
+        data = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(key).strip(): str(value).strip() for key, value in data.items() if str(key).strip()}
+
+
+def mr_to_out(mr: MergeRequest) -> MergeRequestOut:
+    data = MergeRequestOut.model_validate(mr)
+    data.liked = bool(mr.liked)
+    data.jira_keys = filter_zz_keys(mr.jira_keys)
+    issues = parse_jira_issues(mr.jira_issues)
+    data.jira_issues = json.dumps(issues, ensure_ascii=False) if issues else ""
+    return data
 
 
 def node_to_out(node: Node) -> NodeOut:
     data = NodeOut.model_validate(node)
     data.is_tbd = bool(node.is_tbd)
-    data.merge_requests = [MergeRequestOut.model_validate(mr) for mr in node.merge_requests]
+    data.merge_requests = [mr_to_out(mr) for mr in node.merge_requests]
+    data.repos = [NodeRepoOut.model_validate(repo) for repo in node.repos]
     return data
+
+
+def ordered_baseline_nodes(db: Session, baseline_id: int) -> list[Node]:
+    nodes = db.query(Node).filter(Node.baseline_id == baseline_id).all()
+    dated = [n for n in nodes if n.release_date]
+    undated = [n for n in nodes if not n.release_date]
+    dated.sort(key=lambda n: (n.release_date or "", n.id))
+    undated.sort(key=lambda n: n.id)
+    return dated + undated
+
+
+def next_baseline_node(db: Session, node: Node) -> Node | None:
+    ordered = ordered_baseline_nodes(db, node.baseline_id)
+    index = next((i for i, item in enumerate(ordered) if item.id == node.id), None)
+    if index is None or index + 1 >= len(ordered):
+        return None
+    return ordered[index + 1]
+
+
+def ensure_node_repo(db: Session, node_id: int, repo_name: str) -> None:
+    name = (repo_name or "").strip()
+    if not name:
+        return
+    exists = db.query(NodeRepo).filter(NodeRepo.node_id == node_id, NodeRepo.name == name).first()
+    if not exists:
+        db.add(NodeRepo(node_id=node_id, name=name))
 
 
 def sort_baseline_nodes(db: Session, baseline_id: int) -> None:
@@ -130,6 +212,10 @@ async def lifespan(_app: FastAPI):
             ("target_branch", "ALTER TABLE merge_requests ADD COLUMN target_branch VARCHAR(200) DEFAULT ''"),
             ("jira_keys", "ALTER TABLE merge_requests ADD COLUMN jira_keys VARCHAR(300) DEFAULT ''"),
             ("jira_issues", "ALTER TABLE merge_requests ADD COLUMN jira_issues TEXT DEFAULT ''"),
+            ("repo_name", "ALTER TABLE merge_requests ADD COLUMN repo_name VARCHAR(120) DEFAULT ''"),
+            ("pipeline_status", "ALTER TABLE merge_requests ADD COLUMN pipeline_status VARCHAR(40) DEFAULT ''"),
+            ("liked", "ALTER TABLE merge_requests ADD COLUMN liked INTEGER DEFAULT 0"),
+            ("liked_by", "ALTER TABLE merge_requests ADD COLUMN liked_by VARCHAR(300) DEFAULT ''"),
         ):
             if column not in mr_columns:
                 conn.execute(text(ddl))
@@ -170,7 +256,7 @@ def get_timeline(db: Session = Depends(get_db)):
     baselines = db.query(Baseline).order_by(Baseline.sort_order, Baseline.id).all()
     nodes = (
         db.query(Node)
-        .options(joinedload(Node.merge_requests))
+        .options(joinedload(Node.merge_requests), joinedload(Node.repos))
         .all()
     )
     nodes_sorted = sorted(
@@ -288,7 +374,12 @@ def create_node(payload: NodeIn, db: Session = Depends(get_db)):
 
 @app.get("/api/nodes/{node_id}", response_model=NodeOut)
 def get_node(node_id: int, db: Session = Depends(get_db)):
-    row = db.query(Node).options(joinedload(Node.merge_requests)).filter(Node.id == node_id).first()
+    row = (
+        db.query(Node)
+        .options(joinedload(Node.merge_requests), joinedload(Node.repos))
+        .filter(Node.id == node_id)
+        .first()
+    )
     if not row:
         raise HTTPException(404, "节点不存在")
     return node_to_out(row)
@@ -296,7 +387,12 @@ def get_node(node_id: int, db: Session = Depends(get_db)):
 
 @app.patch("/api/nodes/{node_id}", response_model=NodeOut)
 def update_node(node_id: int, payload: NodeUpdate, db: Session = Depends(get_db)):
-    row = db.query(Node).options(joinedload(Node.merge_requests)).filter(Node.id == node_id).first()
+    row = (
+        db.query(Node)
+        .options(joinedload(Node.merge_requests), joinedload(Node.repos))
+        .filter(Node.id == node_id)
+        .first()
+    )
     if not row:
         raise HTTPException(404, "节点不存在")
     data = payload.model_dump(exclude_unset=True)
@@ -431,15 +527,47 @@ def delete_connection(connection_id: int, db: Session = Depends(get_db)):
     return {"ok": True}
 
 
+@app.post("/api/nodes/{node_id}/repos", response_model=NodeRepoOut)
+def add_node_repo(node_id: int, payload: NodeRepoIn, db: Session = Depends(get_db)):
+    node = db.get(Node, node_id)
+    if not node:
+        raise HTTPException(404, "节点不存在")
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(400, "仓库名称不能为空")
+    row = NodeRepo(node_id=node_id, name=name)
+    db.add(row)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(400, "该仓库已关联")
+    db.refresh(row)
+    return row
+
+
+@app.delete("/api/repos/{repo_id}")
+def delete_node_repo(repo_id: int, db: Session = Depends(get_db)):
+    row = db.get(NodeRepo, repo_id)
+    if not row:
+        raise HTTPException(404, "仓库不存在")
+    db.query(MergeRequest).filter(
+        MergeRequest.node_id == row.node_id,
+        MergeRequest.repo_name == row.name,
+    ).update({MergeRequest.repo_name: ""}, synchronize_session=False)
+    db.delete(row)
+    db.commit()
+    return {"ok": True}
+
+
 @app.post("/api/nodes/{node_id}/mrs", response_model=MergeRequestOut)
 async def add_merge_request(node_id: int, payload: MergeRequestIn, db: Session = Depends(get_db)):
     node = db.get(Node, node_id)
     if not node:
         raise HTTPException(404, "节点不存在")
-    status = payload.status if payload.status in VALID_MR_STATUS else "pending_review"
     parsed = parse_mr_url(payload.url) if payload.url else None
     title = payload.title.strip() or payload.content.strip()
-    jira_keys = payload.jira_keys.strip() or extract_jira_keys(title, payload.content, payload.related_issues)
+    jira_keys = filter_zz_keys(payload.jira_keys) or extract_jira_keys(title, payload.content, payload.related_issues)
     row = MergeRequest(
         node_id=node_id,
         title=title,
@@ -447,12 +575,15 @@ async def add_merge_request(node_id: int, payload: MergeRequestIn, db: Session =
         people=payload.people.strip(),
         owner=payload.owner.strip() or payload.people.strip(),
         target_branch=payload.target_branch.strip(),
+        repo_name=payload.repo_name.strip(),
         related_issues=payload.related_issues.strip(),
         jira_keys=jira_keys,
         url=payload.url.strip(),
         gitlab_project=parsed["project"] if parsed else "",
         gitlab_iid=parsed["iid"] if parsed else None,
-        status=status,
+        status="pending_review",
+        liked=0,
+        pipeline_status="",
     )
     db.add(row)
     db.commit()
@@ -465,7 +596,7 @@ async def add_merge_request(node_id: int, payload: MergeRequestIn, db: Session =
         row.jira_issues = await resolve_jira_issues(db, row.jira_keys)
     db.commit()
     db.refresh(row)
-    return row
+    return mr_to_out(row)
 
 
 @app.patch("/api/mrs/{mr_id}", response_model=MergeRequestOut)
@@ -485,9 +616,53 @@ def update_merge_request(mr_id: int, payload: MergeRequestUpdate, db: Session = 
         if parsed:
             row.gitlab_project = parsed["project"]
             row.gitlab_iid = parsed["iid"]
+    if "jira_keys" in data:
+        row.jira_keys = filter_zz_keys(row.jira_keys)
     db.commit()
     db.refresh(row)
-    return row
+    return mr_to_out(row)
+
+
+@app.post("/api/mrs/{mr_id}/move-next")
+def move_merge_request_next(mr_id: int, payload: MergeRequestMoveIn | None = None, db: Session = Depends(get_db)):
+    row = db.get(MergeRequest, mr_id)
+    if not row:
+        raise HTTPException(404, "MR 不存在")
+    current = db.get(Node, row.node_id)
+    if not current:
+        raise HTTPException(404, "节点不存在")
+
+    target = None
+    if payload and payload.node_id:
+        target = db.get(Node, payload.node_id)
+        if not target:
+            raise HTTPException(404, "目标节点不存在")
+        if target.baseline_id != current.baseline_id:
+            raise HTTPException(400, "只能转到同一基线的节点")
+        if target.id == current.id:
+            raise HTTPException(400, "MR 已在当前节点")
+    else:
+        target = next_baseline_node(db, current)
+        if not target:
+            return {
+                "moved": False,
+                "reason": "no_next_node",
+                "baseline_id": current.baseline_id,
+                "node_id": current.id,
+                "message": "没有下一个节点",
+            }
+
+    row.node_id = target.id
+    ensure_node_repo(db, target.id, row.repo_name)
+    db.commit()
+    db.refresh(row)
+    return {
+        "moved": True,
+        "mr": mr_to_out(row),
+        "from_node_id": current.id,
+        "to_node_id": target.id,
+        "to_software_version": target.software_version,
+    }
 
 
 @app.post("/api/mrs/{mr_id}/refresh-jira", response_model=MergeRequestOut)
@@ -495,12 +670,11 @@ async def refresh_mr_jira(mr_id: int, db: Session = Depends(get_db)):
     row = db.get(MergeRequest, mr_id)
     if not row:
         raise HTTPException(404, "MR 不存在")
-    if not row.jira_keys:
-        row.jira_keys = extract_jira_keys(row.title, row.content, row.related_issues)
+    row.jira_keys = filter_zz_keys(row.jira_keys) or extract_jira_keys(row.title, row.content, row.related_issues)
     row.jira_issues = await resolve_jira_issues(db, row.jira_keys)
     db.commit()
     db.refresh(row)
-    return row
+    return mr_to_out(row)
 
 
 @app.get("/api/changes/export")
@@ -554,6 +728,7 @@ def read_settings(db: Session = Depends(get_db)):
         jira_username=jira["jira_username"],
         jira_password_set=jira["jira_password_set"],
         jira_password_masked=jira["jira_password_masked"],
+        name_map=get_name_map(db),
     )
 
 
@@ -568,6 +743,12 @@ def update_settings(payload: SettingsIn, db: Session = Depends(get_db)):
     set_setting(db, "jira_username", payload.jira_username.strip())
     if payload.jira_password is not None and payload.jira_password.strip() and "*" not in payload.jira_password:
         set_setting(db, "jira_password", payload.jira_password.strip())
+    cleaned = {
+        str(key).strip(): str(value).strip()
+        for key, value in (payload.name_map or {}).items()
+        if str(key).strip() and str(value).strip()
+    }
+    set_setting(db, "name_map", json.dumps(cleaned, ensure_ascii=False))
     db.commit()
     return read_settings(db)
 

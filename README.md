@@ -25,7 +25,10 @@ branch:release/asd-5.0
 | 节点信息 | 鼠标悬浮显示冻结时间和发版时间；双击打开合入与 MR 看板 |
 | 切出分支 | 从当前节点切出时，在下一行新建一条基线并创建节点，红线连接 |
 | 汇入分支 | 将节点汇入已有基线节点，绿线连接 |
-| GitLab 监控 | 使用 Personal Access Token 轮询 MR，按 Review / 合入状态分栏展示 |
+| GitLab 监控 | 使用 Personal Access Token 轮询 MR 的 CI、点赞和合入状态 |
+| 节点关联仓库 | 双击节点后可按 safety、safety shadow 等仓库拆分，并支持增删仓库名 |
+| 姓名映射 | 系统设置中可把 MR 英文名映射成中文名，页面显示时自动转换 |
+| Jira 过滤 | 只关注 ZZ 开头的问题单，其余 Jira 问题忽略 |
 
 ---
 
@@ -144,31 +147,38 @@ asd/perception、asd/planning、asd/diag
 
 ## 合入看板与 GitLab MR
 
-双击节点后，可以看到四块内容：
+双击节点后，页面分成上下两块：
+
+1. 上半部分维护计划合入内容，以及本节点关联仓库。仓库名称可增加、删除，例如 `safety`、`safety shadow`、`vehicle confirm`、`traffic land`。
+2. 下半部分是变更记录页，包含 MR 状态分栏、登记表和表格。
 
 | 区块 | 颜色 | 含义 |
 | --- | --- | --- |
 | 计划合入内容 | 浅灰 | 本节点计划合入的文字说明 |
-| MR 待 Review | 黄色 | 已登记、尚未完成 Review |
-| MR Review 完成 | 蓝色 | Review 已完成，尚未合入 |
-| 合入完成 | 绿色 | MR 已合并 |
+| 关联仓库 | 浅蓝 | 本节点拆分出的仓库名称 |
+| MR 待 Review | 黄色 | 新添加的 MR 默认在这里 |
+| MR Review 完成 | 蓝色 | GitLab 上已点赞，视为 Review 完成 |
+| 合入完成 | 绿色 | MR 已 merged |
 
-每条 MR 展示内容、人员、关联问题和链接。
+每条 MR 展示内容、仓库、人员、CI、点赞、关联问题和链接。Jira 只保留 `ZZ` 开头的问题单。
+
+如果某条 MR 赶不上当前版本，可点 **转到下一节点**，把它移到同一基线的下一个版本节点。如果当前已经是最后一个节点，系统会提示没有下一节点，并打开节点配置对话框；保存新节点后，这条 MR 会转到新节点。
 
 ### 接入 GitLab
 
-1. 打开右上角 **GitLab 设置**
+1. 打开右上角 **系统设置**
 2. 填写 GitLab 地址，例如 `https://gitlab.example.com`
 3. 填写 Personal Access Token，权限至少包含 `read_api`
-4. 在节点详情中粘贴 MR 链接，例如  
+4. 如需把英文提交人显示成中文，在同一页配置英文名到中文名的映射
+5. 在节点详情中粘贴 MR 链接，例如  
    `https://gitlab.example.com/group/project/-/merge_requests/12`
-5. 系统会立即尝试同步，并按设定周期继续轮询
+6. 系统会立即尝试同步，并按设定周期继续轮询 CI、点赞和合入状态
 
 状态对应关系：
 
-- MR 仍为 opened，且未批准：待 Review
-- 已批准但未合并：Review 完成
-- 已 merged：合入完成
+- 新添加的 MR 默认是待 Review
+- GitLab 上点赞后：Review 完成
+- MR 变为 merged：合入完成
 
 右上角 **同步 MR** 可手动触发一次全量同步。
 

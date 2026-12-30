@@ -44,6 +44,11 @@ class Node(Base):
         back_populates="node",
         cascade="all, delete-orphan",
     )
+    repos: Mapped[list["NodeRepo"]] = relationship(
+        back_populates="node",
+        cascade="all, delete-orphan",
+        order_by="NodeRepo.id",
+    )
 
 
 class Connection(Base):
@@ -70,6 +75,10 @@ class MergeRequest(Base):
     people: Mapped[str] = mapped_column(String(300), default="")
     owner: Mapped[str] = mapped_column(String(120), default="")
     target_branch: Mapped[str] = mapped_column(String(200), default="")
+    repo_name: Mapped[str] = mapped_column(String(120), default="")
+    pipeline_status: Mapped[str] = mapped_column(String(40), default="")
+    liked: Mapped[int] = mapped_column(Integer, default=0)
+    liked_by: Mapped[str] = mapped_column(String(300), default="")
     related_issues: Mapped[str] = mapped_column(String(300), default="")
     jira_keys: Mapped[str] = mapped_column(String(300), default="")
     jira_issues: Mapped[str] = mapped_column(Text, default="")
@@ -82,6 +91,18 @@ class MergeRequest(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     node: Mapped[Node] = relationship(back_populates="merge_requests")
+
+
+class NodeRepo(Base):
+    __tablename__ = "node_repos"
+    __table_args__ = (UniqueConstraint("node_id", "name", name="uq_node_repo"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    node: Mapped[Node] = relationship(back_populates="repos")
 
 
 class Setting(Base):

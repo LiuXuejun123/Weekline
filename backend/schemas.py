@@ -65,6 +65,10 @@ class MergeRequestOut(BaseModel):
     people: str
     owner: str = ""
     target_branch: str = ""
+    repo_name: str = ""
+    pipeline_status: str = ""
+    liked: bool = False
+    liked_by: str = ""
     related_issues: str
     jira_keys: str = ""
     jira_issues: str = ""
@@ -74,6 +78,15 @@ class MergeRequestOut(BaseModel):
     status: str
     last_synced_at: Optional[datetime]
     sync_error: str
+
+    class Config:
+        from_attributes = True
+
+
+class NodeRepoOut(BaseModel):
+    id: int
+    node_id: int
+    name: str
 
     class Config:
         from_attributes = True
@@ -90,6 +103,7 @@ class NodeOut(BaseModel):
     planned_merge_content: str
     notes: str
     merge_requests: list[MergeRequestOut] = Field(default_factory=list)
+    repos: list["NodeRepoOut"] = Field(default_factory=list)
 
     class Config:
         from_attributes = True
@@ -131,10 +145,15 @@ class MergeRequestIn(BaseModel):
     people: str = ""
     owner: str = ""
     target_branch: str = ""
+    repo_name: str = ""
     related_issues: str = ""
     jira_keys: str = ""
     url: str = ""
     status: str = "pending_review"
+
+
+class MergeRequestMoveIn(BaseModel):
+    node_id: Optional[int] = None
 
 
 class MergeRequestUpdate(BaseModel):
@@ -143,6 +162,7 @@ class MergeRequestUpdate(BaseModel):
     people: Optional[str] = None
     owner: Optional[str] = None
     target_branch: Optional[str] = None
+    repo_name: Optional[str] = None
     related_issues: Optional[str] = None
     jira_keys: Optional[str] = None
     url: Optional[str] = None
@@ -156,6 +176,7 @@ class SettingsIn(BaseModel):
     jira_url: str = ""
     jira_username: str = ""
     jira_password: Optional[str] = None
+    name_map: dict[str, str] = Field(default_factory=dict)
 
 
 class SettingsOut(BaseModel):
@@ -169,6 +190,11 @@ class SettingsOut(BaseModel):
     jira_username: str = ""
     jira_password_set: bool = False
     jira_password_masked: str = ""
+    name_map: dict[str, str] = Field(default_factory=dict)
+
+
+class NodeRepoIn(BaseModel):
+    name: str
 
 
 class TimelineOut(BaseModel):
